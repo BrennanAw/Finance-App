@@ -10,7 +10,8 @@ import {
   CalendarDays, ChevronLeft, ChevronRight, Target, BarChart3, Sparkles,
   Landmark, Banknote, CreditCard, CircleDollarSign, HandCoins, Pencil, Check,
   Moon, Sun, Palette, ArrowRightLeft, Menu, X, SlidersHorizontal, Tag, Upload,
-  Briefcase, Coins, Home, Car, GraduationCap, Gift, ShoppingBag, Smartphone, Building2, Gem, Heart, Star, Plane, MoreHorizontal
+  Briefcase, Coins, Home, Car, GraduationCap, Gift, ShoppingBag, Smartphone, Building2, Gem, Heart, Star, Plane, MoreHorizontal, Search,
+  FileText, Printer, Lightbulb, CheckCircle2, AlertTriangle, ArrowUpRight, ArrowDownRight, ShieldCheck, Store, Receipt
 } from "lucide-react";
 
 /* ---------- design tokens ---------- */
@@ -1320,6 +1321,7 @@ export default function FinanceTracker() {
     { group: "analysis", label: "Analysis", icon: BarChart3, children: [
       { id: "periods", label: "Periods", icon: CalendarDays },
       { id: "insights", label: "Insights", icon: BarChart3 },
+      { id: "report", label: "Report", icon: FileText },
     ] },
     { group: "planning", label: "Planning", icon: PiggyBank, children: [
       { id: "budgets", label: "Budgets", icon: PiggyBank },
@@ -1467,6 +1469,10 @@ export default function FinanceTracker() {
           {tab === "ledger" && <Ledger entries={data.entries} onRemove={removeEntry} onUpdate={updateEntry} onToggleBudget={toggleEntryBudget} onBulkAdd={bulkAddEntries} preset={ledgerPreset} catGroups={data.categoryGroups} categories={data.categories} accounts={data.accounts} quickAdds={data.quickAdds} onAddCategory={addCategory} />}
           {tab === "periods" && <Periods entries={reportEntries} accounts={data.accounts} />}
           {tab === "insights" && <Insights entries={reportEntries} accounts={data.accounts} groups={data.categoryGroups} />}
+          {tab === "report" && (
+            <Report allEntries={data.entries} accounts={data.accounts} budgets={data.budgets} masterBudgets={data.masterBudgets}
+              recurring={data.recurring} groups={data.categoryGroups} onGoTab={setTab} onGoLedgerFiltered={goLedgerFiltered} onQuickAction={goAdd} />
+          )}
           {tab === "budgets" && (
             <Budgets
               entries={data.entries}
@@ -1656,6 +1662,10 @@ function Dashboard({ entries, watchPrefs, onSetWatchPrefs, showChecklist, onDism
         <QuickAction icon={<Plus size={18} />} color={COLORS.green} label="Add Income" onClick={() => onQuickAction("income")} />
         <QuickAction icon={<Users size={18} />} color={COLORS.blue} label="Debts" onClick={onGoDebts} />
         <QuickAction icon={<Sparkles size={18} />} color={COLORS.orange} label="Insights" onClick={onGoInsights} />
+      </div>
+
+      <div className="no-print" style={{ marginBottom: 16 }}>
+        <ReportTeaser allEntries={entries} accounts={accounts} budgets={budgets} masterBudgets={masterBudgets} recurring={recurring} groups={groups} onOpen={() => onGoTab("report")} />
       </div>
 
       {showChecklist && (
@@ -3058,6 +3068,37 @@ function CustomRangePicker({ from, to, onChange }) {
   );
 }
 
+// Everything a ledger search can match for one transaction: note, category and
+// its group, account names, type, amount (several spellings), dates (ISO,
+// "18 Nov 2026", "Today"/"Yesterday"), people who owe you, and tags.
+function ledgerSearchText(e, accounts, catGroups) {
+  const acctName = (id) => (accounts.find((a) => a.id === id) || {}).name || "";
+  const d = parseLocal(e.date);
+  const parts = [
+    e.note, e.category, e.categoryLabel, parentOf(catGroups, e.type, e.category), e.type,
+    e.type === "transfer" ? `${acctName(e.fromAccountId)} ${acctName(e.toAccountId)} transfer` : (e.accountId ? acctName(e.accountId) : "unassigned"),
+    e.amount != null ? `${e.amount} ${Number(e.amount).toFixed(2)} ${fmt(e.amount)}` : "",
+    e.date, d.toLocaleDateString("en-MY", { day: "numeric", month: "short", year: "numeric" }),
+    d.toLocaleDateString("en-MY", { weekday: "long", month: "long" }), relDateLabel(e.date),
+    (e.debts || []).map((x) => x.name).join(" "), e.debts && e.debts.length ? "split owe owes iou" : "",
+    e.recurring ? "recurring" : "", e.adjustment ? "adjustment balance adjustment" : "", e.excludeFromBudget ? "no budget excluded" : "",
+  ];
+  return parts.filter(Boolean).join(" ").toLowerCase();
+}
+// Splits a query into words that must all match; ">50" / "<20" / ">=100"
+// filter by amount instead of text.
+function parseLedgerQuery(q) {
+  const words = [], amount = [];
+  (q || "").toLowerCase().trim().split(/\s+/).filter(Boolean).forEach((w) => {
+    const m = w.match(/^(>=|<=|>|<)(?:rm)?(\d+(?:\.\d+)?)$/);
+    if (m) amount.push({ op: m[1], v: parseFloat(m[2]) }); else words.push(w.replace(/^rm$/, ""));
+  });
+  return { words: words.filter(Boolean), amount };
+}
+function amountMatches(a, conds) {
+  return conds.every(({ op, v }) => (op === ">" ? a > v : op === "<" ? a < v : op === ">=" ? a >= v : a <= v));
+}
+
 function Ledger({ entries, catGroups, onRemove, onUpdate, onToggleBudget, onBulkAdd, preset, categories, accounts, quickAdds, onAddCategory }) {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
@@ -3069,6 +3110,7 @@ function Ledger({ entries, catGroups, onRemove, onUpdate, onToggleBudget, onBulk
   const [catFilter, setCatFilter] = useState("all");
   const [acctFilter, setAcctFilter] = useState("all");
   const [showAdjustments, setShowAdjustments] = useState(true);
+  const [search, setSearch] = useState("");
   const [editingId, setEditingId] = useState(null);
   const [page, setPage] = useState(1);
   const PAGE_SIZE = 20;
@@ -3083,7 +3125,7 @@ function Ledger({ entries, catGroups, onRemove, onUpdate, onToggleBudget, onBulk
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preset && preset.token]);
 
-  useEffect(() => { setPage(1); }, [periodType, typeFilter, catFilter, acctFilter, anchor, showAdjustments, customFrom, customTo]);
+  useEffect(() => { setPage(1); }, [periodType, typeFilter, catFilter, acctFilter, anchor, showAdjustments, customFrom, customTo, search]);
 
   const rangeKey = periodType === "day" ? "daily" : periodType === "week" ? "weekly" : "monthly";
   const range = periodType === "all" ? null : periodType === "custom" ? customRange(customFrom, customTo) : periodRange(rangeKey, anchor);
@@ -3102,6 +3144,8 @@ function Ledger({ entries, catGroups, onRemove, onUpdate, onToggleBudget, onBulk
     return e.accountId === acctFilter;
   };
 
+  const query = useMemo(() => parseLedgerQuery(search), [search]);
+  const searching = query.words.length > 0 || query.amount.length > 0;
   const filtered = useMemo(() => (
     [...entries]
       .filter((e) => periodType === "all" || (e.date >= range.start && e.date <= range.end))
@@ -3109,8 +3153,15 @@ function Ledger({ entries, catGroups, onRemove, onUpdate, onToggleBudget, onBulk
       .filter((e) => catFilter === "all" || e.category === catFilter || parentOf(catGroups, e.type, e.category) === catFilter)
       .filter(matchesAccount)
       .filter((e) => showAdjustments || !e.adjustment)
+      .filter((e) => {
+        if (!query.words.length && !query.amount.length) return true;
+        if (query.amount.length && !amountMatches(e.amount || 0, query.amount)) return false;
+        if (!query.words.length) return true;
+        const hay = ledgerSearchText(e, accounts, catGroups);
+        return query.words.every((w) => hay.includes(w));
+      })
       .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt)
-  ), [entries, periodType, range && range.start, range && range.end, typeFilter, catFilter, acctFilter, showAdjustments, catGroups]);
+  ), [entries, periodType, range && range.start, range && range.end, typeFilter, catFilter, acctFilter, showAdjustments, catGroups, query, accounts]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const clampedPage = Math.min(page, totalPages);
@@ -3158,6 +3209,26 @@ function Ledger({ entries, catGroups, onRemove, onUpdate, onToggleBudget, onBulk
         </button>
       </div>
     }>
+      <div style={{ position: "relative", marginBottom: searching ? 8 : 14 }}>
+        <Search size={16} style={{ position: "absolute", left: 12, top: "50%", transform: "translateY(-50%)", color: COLORS.mutedLight, pointerEvents: "none" }} />
+        <input type="text" inputMode="search" enterKeyHint="search" autoComplete="off" value={search} onChange={(e) => setSearch(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Escape") setSearch(""); }}
+          placeholder="Search notes, categories, accounts, amounts, dates…" aria-label="Search transactions"
+          style={{ width: "100%", boxSizing: "border-box", paddingLeft: 36, paddingRight: search ? 36 : 12 }} />
+        {search && (
+          <button onClick={() => setSearch("")} aria-label="Clear search" style={{
+            position: "absolute", right: 6, top: "50%", transform: "translateY(-50%)", background: "none", border: "none",
+            color: COLORS.muted, cursor: "pointer", display: "flex", padding: 6
+          }}><X size={15} /></button>
+        )}
+      </div>
+      {searching && (
+        <div style={{ fontSize: 12, color: COLORS.muted, marginBottom: 14, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <span><strong style={{ color: COLORS.text }}>{filtered.length}</strong> result{filtered.length === 1 ? "" : "s"}</span>
+          {activeFilterCount > 0 && <span>· within your filters</span>}
+          {query.amount.length > 0 && <span>· amount {query.amount.map((a) => `${a.op} ${fmt(a.v)}`).join(", ")}</span>}
+        </div>
+      )}
       {importOpen && (
         <CsvImporter
           categories={categories}
@@ -3245,7 +3316,11 @@ function Ledger({ entries, catGroups, onRemove, onUpdate, onToggleBudget, onBulk
         </div>
       )}
 
-      {filtered.length === 0 && <EmptyNote>No entries match this filter.</EmptyNote>}
+      {filtered.length === 0 && (
+        <EmptyNote>
+          {searching ? <>No transactions match "{search.trim()}"{activeFilterCount > 0 ? " with your current filters" : ""}. Try fewer words, or a different spelling.</> : "No entries match this filter."}
+        </EmptyNote>
+      )}
       {groups.map(([date, items], gi) => (
         <div key={date} style={{ marginBottom: gi === groups.length - 1 ? 0 : 6 }}>
           <div style={{ fontSize: 11.5, fontWeight: 700, color: COLORS.muted, padding: "10px 2px 4px" }}>{relDateLabel(date)}</div>
@@ -3723,6 +3798,562 @@ function CompareRow({ label, current, previous, higherIsBetter }) {
   );
 }
 
+/* ---------- financial report ---------- */
+
+const REPORT_PERIODS = [["month", "This month"], ["lastMonth", "Last month"], ["90d", "Last 90 days"], ["year", "This year"]];
+
+// The period a report covers, plus the comparison period: always the same
+// length so changes are fair (this month so far vs the same days last month).
+function reportRanges(kind, now = new Date()) {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const monthName = (d, withYear) => d.toLocaleDateString("en-MY", withYear ? { month: "long", year: "numeric" } : { month: "long" });
+  if (kind === "lastMonth") {
+    const s = new Date(today.getFullYear(), today.getMonth() - 1, 1), e = new Date(today.getFullYear(), today.getMonth(), 0);
+    const ps = new Date(today.getFullYear(), today.getMonth() - 2, 1), pe = new Date(today.getFullYear(), today.getMonth() - 1, 0);
+    return { cur: [s, e], prev: [ps, pe], label: monthName(s, true), prevLabel: monthName(ps), isMonth: false };
+  }
+  if (kind === "90d") {
+    const s = addDays(today, -89);
+    return { cur: [s, today], prev: [addDays(s, -90), addDays(s, -1)], label: "Last 90 days", prevLabel: "the 90 days before", isMonth: false };
+  }
+  if (kind === "year") {
+    const s = new Date(today.getFullYear(), 0, 1), ps = new Date(today.getFullYear() - 1, 0, 1);
+    const pe = new Date(today.getFullYear() - 1, today.getMonth(), Math.min(today.getDate(), daysInMonth(today.getFullYear() - 1, today.getMonth() + 1)));
+    return { cur: [s, today], prev: [ps, pe], label: `${today.getFullYear()} so far`, prevLabel: `the same period of ${today.getFullYear() - 1}`, isMonth: false };
+  }
+  const s = new Date(today.getFullYear(), today.getMonth(), 1);
+  const ps = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+  const pe = new Date(ps.getFullYear(), ps.getMonth(), Math.min(today.getDate(), daysInMonth(ps.getFullYear(), ps.getMonth() + 1)));
+  return { cur: [s, today], prev: [ps, pe], label: `${monthName(s, true)} so far`, prevLabel: `the same days of ${monthName(ps)}`, isMonth: true };
+}
+
+const pctText = (x) => `${Math.round(Math.abs(x) * 100)}%`;
+const roundUp10 = (n) => Math.ceil(n / 10) * 10;
+
+// Builds the whole report from the user's data: totals and changes, a health
+// score, insights, wins and a prioritised list of actions. Pure, so the
+// dashboard can show the score without rendering the full report.
+function buildReport({ allEntries, accounts, budgets, masterBudgets, recurring, groups, kind }) {
+  const r = reportRanges(kind);
+  const [cs, ce] = r.cur.map(isoOf);
+  const [ps, pe] = r.prev.map(isoOf);
+  const entries = allEntries.filter((e) => !e.adjustment && e.type !== "transfer");
+  const cur = entries.filter((e) => e.date >= cs && e.date <= ce);
+  const prev = entries.filter((e) => e.date >= ps && e.date <= pe);
+  const total = (arr, t) => arr.filter((e) => e.type === t).reduce((s, e) => s + e.amount, 0);
+  const income = total(cur, "income"), expense = total(cur, "expense");
+  const prevIncome = total(prev, "income"), prevExpense = total(prev, "expense");
+  const net = income - expense, prevNet = prevIncome - prevExpense;
+  const savingsRate = income > 0 ? net / income : null;
+  const days = Math.max(1, Math.round((r.cur[1] - r.cur[0]) / 86400000) + 1);
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+
+  // Spending by category group (or category when it has no group).
+  const keyOf = (e) => parentOf(groups, e.type, e.category) || e.category;
+  const byKey = (arr) => {
+    const m = {};
+    arr.filter((e) => e.type === "expense").forEach((e) => { const k = keyOf(e); m[k] = (m[k] || 0) + e.amount; });
+    return m;
+  };
+  const curCats = byKey(cur), prevCats = byKey(prev);
+  const catRows = [...new Set([...Object.keys(curCats), ...Object.keys(prevCats)])]
+    .map((name) => {
+      const c = curCats[name] || 0, p = prevCats[name] || 0;
+      return { name, cur: c, prev: p, change: c - p, pct: p > 0 ? (c - p) / p : null, share: expense > 0 ? c / expense : 0 };
+    })
+    .filter((x) => x.cur > 0 || x.prev > 0)
+    .sort((a, b) => b.cur - a.cur);
+  const increases = catRows.filter((x) => x.prev > 0 && x.change >= 30 && x.pct >= 0.2).sort((a, b) => b.change - a.change);
+  const decreases = catRows.filter((x) => x.prev > 0 && x.change <= -30 && x.pct <= -0.2).sort((a, b) => a.change - b.change);
+
+  // Merchants / payees by note.
+  const merch = {};
+  cur.filter((e) => e.type === "expense" && (e.note || "").trim()).forEach((e) => {
+    const k = e.note.trim().toLowerCase();
+    (merch[k] = merch[k] || { name: e.note.trim(), total: 0, count: 0 });
+    merch[k].total += e.amount; merch[k].count += 1;
+  });
+  const merchants = Object.values(merch).sort((a, b) => b.total - a.total).slice(0, 5);
+
+  // Large / unusual purchases, judged against the typical expense of the last 90 days.
+  const last90 = entries.filter((e) => e.type === "expense" && e.date >= isoOf(addDays(today, -89)) && e.date <= isoOf(today));
+  const sortedAmts = last90.map((e) => e.amount).sort((a, b) => a - b);
+  const median = sortedAmts.length ? sortedAmts[Math.floor(sortedAmts.length / 2)] : 0;
+  const largest = cur.filter((e) => e.type === "expense").sort((a, b) => b.amount - a.amount).slice(0, 3)
+    .map((e) => ({ ...e, unusual: median > 0 && e.amount >= Math.max(150, median * 3) }));
+
+  // Weekday vs weekend daily spend.
+  let wkDays = 0, weDays = 0;
+  for (let d = new Date(r.cur[0]); d <= r.cur[1]; d = addDays(d, 1)) { const g = d.getDay(); if (g === 0 || g === 6) weDays += 1; else wkDays += 1; }
+  const weekendSpend = cur.filter((e) => e.type === "expense" && [0, 6].includes(parseLocal(e.date).getDay())).reduce((s, e) => s + e.amount, 0);
+  const weekdaySpend = expense - weekendSpend;
+  const weekendAvg = weDays ? weekendSpend / weDays : 0, weekdayAvg = wkDays ? weekdaySpend / wkDays : 0;
+
+  // Balance and cash cushion (months of spending the balance covers).
+  const balance = accounts.reduce((s, a) => s + (a.initialBalance || 0), 0)
+    + allEntries.reduce((s, e) => (e.type === "transfer" ? s : s + (e.type === "income" ? e.amount : -e.amount)), 0);
+  const avgMonthlySpend = last90.reduce((s, e) => s + e.amount, 0) / 3;
+  const runway = avgMonthlySpend > 0 ? balance / avgMonthlySpend : null;
+
+  // Recurring commitments, as a monthly amount.
+  const recurringItems = (recurring || []).filter((x) => x.active && !isRecurringEnded(x))
+    .map((x) => ({ ...x, monthly: x.amount * ((x.frequency || "monthly") === "weekly" ? 52 / 12 : 1) }));
+  const recurringOut = recurringItems.filter((x) => x.type === "expense").reduce((s, x) => s + x.monthly, 0);
+  const recurringIn = recurringItems.filter((x) => x.type === "income").reduce((s, x) => s + x.monthly, 0);
+  const monthlyIncomeEst = Math.max(recurringIn, (entries.filter((e) => e.type === "income" && e.date >= isoOf(addDays(today, -89))).reduce((s, e) => s + e.amount, 0)) / 3);
+
+  // Money owed to you.
+  const owed = [];
+  allEntries.forEach((e) => (e.debts || []).forEach((d) => { if (!d.settled) owed.push({ ...d, date: e.date, note: e.note }); }));
+  const owedTotal = owed.reduce((s, d) => s + d.amount, 0);
+  const owedPeople = new Set(owed.map((d) => d.name.trim().toLowerCase())).size;
+  const oldestOwed = owed.length ? owed.reduce((a, b) => (a.date < b.date ? a : b)) : null;
+  const oldestOwedDays = oldestOwed ? Math.round((today - parseLocal(oldestOwed.date)) / 86400000) : 0;
+
+  // This month's budgets (always the current month, whatever the report period).
+  const mRange = periodRange("monthly", today);
+  const expBudgets = (budgets && budgets.expense) || {};
+  const budgetChecks = Object.entries(expBudgets).filter(([, p]) => p.monthly != null).map(([cat, p]) => {
+    const scope = categoryScope(groups, "expense", cat);
+    const spent = allEntries.filter((e) => e.type === "expense" && !isExcludedFrom(e, "monthly") && scope.includes(e.category) && e.date >= mRange.start && e.date <= mRange.end).reduce((s, e) => s + e.amount, 0);
+    return { cat, lim: p.monthly, spent, status: budgetStatus(p.monthly, spent, false) };
+  });
+  const masterMonthly = masterBudgets && masterBudgets.expense && masterBudgets.expense.monthly;
+  const monthSpent = allEntries.filter((e) => e.type === "expense" && !isExcludedFrom(e, "monthly") && e.date >= mRange.start && e.date <= mRange.end).reduce((s, e) => s + e.amount, 0);
+  const budgetedNames = new Set(Object.keys(expBudgets).filter((k) => Object.keys(expBudgets[k]).length > 0));
+  const hasAnyBudget = budgetedNames.size > 0 || !!(masterBudgets && masterBudgets.expense && Object.keys(masterBudgets.expense).length);
+
+  // Month pace: where this month's spending is heading.
+  let pace = null;
+  if (r.isMonth) {
+    const dom = today.getDate(), dim = daysInMonth(today.getFullYear(), today.getMonth() + 1);
+    const projected = dom > 0 ? (monthSpent / dom) * dim : 0;
+    const lastFull = entries.filter((e) => e.type === "expense" && e.date >= isoOf(new Date(today.getFullYear(), today.getMonth() - 1, 1)) && e.date <= isoOf(new Date(today.getFullYear(), today.getMonth(), 0))).reduce((s, e) => s + e.amount, 0);
+    const ref = masterMonthly ? { amount: masterMonthly, label: "your monthly budget" } : lastFull > 0 ? { amount: lastFull, label: "last month's spending" } : null;
+    pace = { projected, ref, daysLeft: dim - dom, spent: monthSpent, dailyAllowance: ref && dim - dom > 0 ? Math.max(0, (ref.amount - monthSpent) / (dim - dom)) : null };
+  }
+
+  // Health score (0-100) from four parts.
+  const spendTrend = prevExpense > 0 ? (expense / days) / (prevExpense / Math.max(1, Math.round((r.prev[1] - r.prev[0]) / 86400000) + 1)) - 1 : 0;
+  const parts = [
+    { id: "savings", label: "Savings rate", max: 35,
+      score: savingsRate == null ? (expense > 0 ? 0 : 17) : Math.max(0, Math.min(35, (savingsRate / 0.2) * 35)),
+      note: savingsRate == null ? "No income logged this period" : `Saving ${savingsRate < 0 ? "−" : ""}${pctText(savingsRate)} of income (aim for 20%+)` },
+    { id: "budgets", label: "Budgets", max: 25,
+      score: budgetChecks.length ? 25 * (budgetChecks.filter((b) => b.status !== "over").length / budgetChecks.length) : (hasAnyBudget ? 18 : 8),
+      note: budgetChecks.length ? `${budgetChecks.filter((b) => b.status !== "over").length} of ${budgetChecks.length} monthly budgets on track` : "No monthly category budgets yet" },
+    { id: "cushion", label: "Cash cushion", max: 25,
+      score: runway == null ? 12 : Math.max(0, Math.min(25, (runway / 6) * 25)),
+      note: runway == null ? "Not enough spending history yet" : `Balance covers about ${runway < 0 ? 0 : runway.toFixed(1)} months of spending` },
+    { id: "trend", label: "Spending trend", max: 15,
+      score: spendTrend <= 0.05 ? 15 : Math.max(0, 15 - ((spendTrend - 0.05) / 0.25) * 15),
+      note: prevExpense > 0 ? `Daily spending ${spendTrend >= 0 ? "up" : "down"} ${pctText(spendTrend)} vs ${r.prevLabel}` : "No earlier period to compare yet" },
+  ];
+  const score = Math.round(parts.reduce((s, p) => s + p.score, 0));
+  const grade = score >= 80 ? "Excellent" : score >= 60 ? "Good" : score >= 40 ? "Fair" : "Needs attention";
+
+  // Actions, highest priority first. `go` names where the button takes you.
+  const actions = [];
+  budgetChecks.filter((b) => b.status === "over").forEach((b) => actions.push({ pr: 3, kind: "warn",
+    title: `Over your ${b.cat} budget by ${fmt(b.spent - b.lim)}`,
+    detail: `You've spent ${fmt(b.spent)} of ${fmt(b.lim)} this month. Pause non-essential ${b.cat.toLowerCase()} spending or adjust the limit if it was unrealistic.`,
+    go: { tab: "budgets", label: "Review budget" } }));
+  if (pace && pace.ref && pace.projected > pace.ref.amount * 1.05) actions.push({ pr: 3, kind: "warn",
+    title: `On pace to spend ${fmt(pace.projected)} this month`,
+    detail: `That's ${fmt(pace.projected - pace.ref.amount)} above ${pace.ref.label}.` + (pace.spent >= pace.ref.amount
+      ? ` You've already passed it by ${fmt(pace.spent - pace.ref.amount)}, so hold off on non-essential spending for the rest of the month.`
+      : pace.dailyAllowance != null ? ` Keep spending under ${fmt(pace.dailyAllowance)} a day for the remaining ${pace.daysLeft} days to stay within it.` : ""),
+    go: { tab: "ledger", period: "month", label: "See this month" } });
+  if (income > 0 && net < 0) actions.push({ pr: 3, kind: "warn",
+    title: `You spent ${fmt(-net)} more than you earned`,
+    detail: `Spending ${fmt(expense)} against ${fmt(income)} income. Start with your biggest category${catRows[0] ? ` — ${catRows[0].name} (${fmt(catRows[0].cur)})` : ""}.`,
+    go: catRows[0] ? { tab: "ledger", category: catRows[0].name, label: `View ${catRows[0].name}` } : { tab: "ledger", label: "View ledger" } });
+  else if (savingsRate != null && savingsRate < 0.2 && income > 0) {
+    const gap = income * 0.2 - net;
+    actions.push({ pr: savingsRate < 0.1 ? 2 : 1, kind: "tip",
+      title: `Lift your savings rate from ${pctText(savingsRate)} to 20%`,
+      detail: `Spending ${fmt(gap)} less this period would get you there${catRows[0] ? ` — e.g. trimming ${catRows[0].name}, your largest category` : ""}.`,
+      go: { tab: "insights", label: "Open Insights" } });
+  }
+  if (income === 0 && expense > 0) actions.push({ pr: 2, kind: "tip",
+    title: "No income logged for this period",
+    detail: "Log your salary or other income so your savings rate and report are accurate. Set it as a recurring item if it comes regularly.",
+    go: { quick: "income", label: "Add income" } });
+  increases.slice(0, 2).forEach((x) => actions.push({ pr: 2, kind: "tip",
+    title: `${x.name} spending is up ${pctText(x.pct)}`,
+    detail: `${fmt(x.cur)} vs ${fmt(x.prev)} in ${r.prevLabel} (+${fmt(x.change)}). Check whether that was planned.`,
+    go: { tab: "ledger", category: x.name, label: `View ${x.name}` } }));
+  if (!hasAnyBudget && expense > 0) actions.push({ pr: 2, kind: "tip",
+    title: "Set up your first budgets",
+    detail: `Start with your top categories${catRows.length ? ` (${catRows.slice(0, 3).map((x) => x.name).join(", ")})` : ""} — limits near your recent average are easiest to keep.`,
+    go: { tab: "budgets", label: "Set budgets" } });
+  else catRows.filter((x) => x.share >= 0.15 && x.name !== "Other" && !budgetedNames.has(x.name) && !childrenOf(groups, "expense", x.name).some((c) => budgetedNames.has(c)))
+    .slice(0, 2).forEach((x) => {
+      const avg = last90.filter((e) => keyOf(e) === x.name).reduce((s, e) => s + e.amount, 0) / 3;
+      actions.push({ pr: 1, kind: "tip",
+        title: `Give ${x.name} a budget`,
+        detail: `It's ${pctText(x.share)} of your spending (${fmt(x.cur)}) with no limit set.${avg > 0 ? ` A monthly limit around ${fmt(roundUp10(avg))} matches your recent average.` : ""}`,
+        go: { tab: "budgets", label: "Set budget" } });
+    });
+  if (runway != null && avgMonthlySpend > 0 && runway < 3) actions.push({ pr: runway < 1 ? 3 : 2, kind: runway < 1 ? "warn" : "tip",
+    title: runway < 1 ? "Your cash cushion is under one month" : `Build your cushion to 3 months (${fmt(avgMonthlySpend * 3)})`,
+    detail: `Your balance of ${fmt(balance)} covers about ${Math.max(0, runway).toFixed(1)} months at your recent spending of ${fmt(avgMonthlySpend)}/month. An emergency fund of 3–6 months protects you from surprises.`,
+    go: { tab: "accounts", label: "View accounts" } });
+  if (monthlyIncomeEst > 0 && recurringOut / monthlyIncomeEst > 0.3) actions.push({ pr: 1, kind: "tip",
+    title: `Recurring bills take ${pctText(recurringOut / monthlyIncomeEst)} of your income`,
+    detail: `${fmt(recurringOut)} a month across ${recurringItems.filter((x) => x.type === "expense").length} items. Cancel or renegotiate anything you no longer use.`,
+    go: { tab: "recurring", label: "Review recurring" } });
+  if (owedTotal > 0 && oldestOwedDays >= 14) actions.push({ pr: 1, kind: "tip",
+    title: `Collect ${fmt(owedTotal)} owed to you`,
+    detail: `${owedPeople} ${owedPeople === 1 ? "person owes" : "people owe"} you; the oldest is ${oldestOwedDays} days old (${oldestOwed.note || "a shared cost"}). A friendly reminder usually does it.`,
+    go: { tab: "debts", label: "Open Debts" } });
+  const otherRow = catRows.find((x) => x.name === "Other");
+  if (otherRow && otherRow.share >= 0.15) actions.push({ pr: 0, kind: "tip",
+    title: `${fmt(otherRow.cur)} is filed under "Other"`,
+    detail: `That's ${pctText(otherRow.share)} of spending. Recategorise it so your budgets and insights are accurate.`,
+    go: { tab: "ledger", category: "Other", label: "Recategorise" } });
+  if (weekendAvg > weekdayAvg * 1.5 && weekendSpend > 100 && weDays > 0 && wkDays > 0) actions.push({ pr: 0, kind: "tip",
+    title: `Weekends cost ${(weekendAvg / Math.max(1, weekdayAvg)).toFixed(1)}× more per day`,
+    detail: `${fmt(weekendAvg)} a day on weekends vs ${fmt(weekdayAvg)} on weekdays. Planning weekend plans ahead is an easy win.`,
+    go: { tab: "insights", label: "See pattern" } });
+  largest.filter((e) => e.unusual).slice(0, 1).forEach((e) => actions.push({ pr: 0, kind: "info",
+    title: `Unusually large: ${fmt(e.amount)} at ${e.note || e.category}`,
+    detail: `On ${formatDateRange(e.date, e.date)} — about ${(e.amount / median).toFixed(0)}× your typical purchase. Make sure it's correct and expected.`,
+    go: { tab: "ledger", category: e.category, label: "Find it" } }));
+  actions.sort((a, b) => b.pr - a.pr);
+
+  // Wins worth celebrating.
+  const wins = [];
+  if (savingsRate != null && savingsRate >= 0.2) wins.push(`You saved ${pctText(savingsRate)} of your income (${fmt(net)}) — above the 20% guideline.`);
+  if (prevExpense > 0 && spendTrend < -0.05) wins.push(`Daily spending is down ${pctText(spendTrend)} vs ${r.prevLabel}.`);
+  decreases.slice(0, 2).forEach((x) => wins.push(`${x.name} spending dropped ${pctText(x.pct)} (−${fmt(-x.change)}).`));
+  if (budgetChecks.length && budgetChecks.every((b) => b.status !== "over")) wins.push(`All ${budgetChecks.length} monthly budgets are within their limits so far.`);
+  if (runway != null && runway >= 6) wins.push(`Your balance covers ${runway.toFixed(1)} months of spending — a solid cushion.`);
+  if (prevNet < 0 && net > 0) wins.push(`You moved from a deficit to saving ${fmt(net)}.`);
+
+  return {
+    r, cs, ce, income, expense, prevIncome, prevExpense, net, prevNet, savingsRate, days,
+    catRows, merchants, largest, median, weekendAvg, weekdayAvg, balance, avgMonthlySpend, runway,
+    recurringItems, recurringOut, recurringIn, monthlyIncomeEst, owedTotal, owedPeople, oldestOwedDays,
+    budgetChecks, masterMonthly, monthSpent, pace, parts, score, grade, actions, wins,
+    txCount: cur.length,
+  };
+}
+
+function scoreColor(score) {
+  return score >= 80 ? COLORS.green : score >= 60 ? COLORS.blue : score >= 40 ? COLORS.amber : COLORS.rose;
+}
+
+function ReportDelta({ cur, prev, higherIsBetter, prevLabel }) {
+  if (!prev && !cur) return null;
+  if (!prev) return <span style={{ color: COLORS.mutedLight }}>No data for {prevLabel}</span>;
+  const diff = cur - prev;
+  const pct = diff / Math.abs(prev);
+  const good = higherIsBetter ? diff >= 0 : diff <= 0;
+  if (Math.abs(diff) < 0.005) return <span style={{ color: COLORS.muted }}>Same as {prevLabel}</span>;
+  return (
+    <span style={{ color: good ? COLORS.green : COLORS.rose, fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 3 }}>
+      {diff > 0 ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}{pctText(pct)} vs {fmt(prev)}
+    </span>
+  );
+}
+
+function Report({ allEntries, accounts, budgets, masterBudgets, recurring, groups, onGoTab, onGoLedgerFiltered, onQuickAction }) {
+  const [kind, setKind] = useState("month");
+  const [showAllActions, setShowAllActions] = useState(false);
+  const rep = useMemo(() => buildReport({ allEntries, accounts, budgets, masterBudgets, recurring, groups, kind }),
+    [allEntries, accounts, budgets, masterBudgets, recurring, groups, kind]);
+
+  const runAction = (go) => {
+    if (!go) return;
+    if (go.quick) onQuickAction(go.quick);
+    else if (go.tab === "ledger") onGoLedgerFiltered(go.period || null, go.category || null);
+    else onGoTab(go.tab);
+  };
+  const pill = (active) => ({
+    padding: "7px 13px", borderRadius: 999, border: "1px solid " + (active ? COLORS.orange : COLORS.border),
+    background: active ? COLORS.orangeLight : COLORS.card, color: active ? COLORS.orangeDark : COLORS.muted, fontSize: 12, fontWeight: 700, cursor: "pointer"
+  });
+  const sColor = scoreColor(rep.score);
+  const shownActions = showAllActions ? rep.actions : rep.actions.slice(0, 6);
+  const kindStyle = {
+    warn: { color: COLORS.rose, bg: COLORS.roseLight, Icon: AlertTriangle, label: "Priority" },
+    tip: { color: COLORS.orangeDark, bg: COLORS.orangeLight, Icon: Lightbulb, label: "Suggestion" },
+    info: { color: COLORS.blue, bg: COLORS.blueLight, Icon: Receipt, label: "Check" },
+  };
+  const rowLine = (i, n) => ({ borderBottom: i < n - 1 ? "1px solid " + COLORS.border : "none" });
+  const empty = rep.txCount === 0;
+
+  return (
+    <div className="report-page">
+      <SectionCard title="Financial Report" icon={<FileText size={13} />} right={
+        <button className="no-print" onClick={() => window.print()} style={{
+          display: "flex", alignItems: "center", gap: 6, padding: "7px 12px", borderRadius: 999, border: "1px solid " + COLORS.border,
+          background: COLORS.card, color: COLORS.muted, fontSize: 12, fontWeight: 700, cursor: "pointer"
+        }}><Printer size={13} /> Save as PDF</button>
+      }>
+        <div className="no-print" style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
+          {REPORT_PERIODS.map(([id, label]) => <button key={id} onClick={() => setKind(id)} style={pill(kind === id)}>{label}</button>)}
+        </div>
+        <div style={{ fontSize: 20, fontWeight: 800, letterSpacing: "-0.01em" }}>{rep.r.label}</div>
+        <div style={{ fontSize: 12.5, color: COLORS.muted, marginTop: 2 }}>
+          {formatDateRange(rep.cs, rep.ce)} · {rep.txCount} transaction{rep.txCount === 1 ? "" : "s"} · compared with {rep.r.prevLabel}
+        </div>
+      </SectionCard>
+
+      {empty ? (
+        <>
+          <div style={{ height: 16 }} />
+          <SectionCard><EmptyNote>No income or expenses in this period yet. Log a few transactions (or pick a longer period) and your report will fill in.</EmptyNote></SectionCard>
+        </>
+      ) : (
+        <>
+          <div style={{ height: 16 }} />
+          {/* Health score */}
+          <SectionCard title="Financial Health" icon={<ShieldCheck size={13} />}>
+            <div style={{ display: "flex", alignItems: "center", gap: 20, flexWrap: "wrap" }}>
+              <div style={{ position: "relative" }}>
+                <BudgetRing pct={rep.score} color={sColor} size={112} stroke={11} label={rep.score} />
+              </div>
+              <div style={{ flex: 1, minWidth: 200 }}>
+                <div style={{ fontSize: 12, color: COLORS.muted, fontWeight: 700 }}>Health score</div>
+                <div style={{ fontSize: 26, fontWeight: 800, color: sColor, letterSpacing: "-0.02em" }}>{rep.score}<span style={{ fontSize: 15, color: COLORS.mutedLight }}> / 100</span> · {rep.grade}</div>
+                <div style={{ fontSize: 12, color: COLORS.muted, marginTop: 2 }}>Based on how much you save, your budgets, your cash cushion and your spending trend.</div>
+              </div>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, marginTop: 16 }}>
+              {rep.parts.map((p) => {
+                const ratio = p.score / p.max;
+                const col = ratio >= 0.75 ? COLORS.green : ratio >= 0.45 ? COLORS.amber : COLORS.rose;
+                return (
+                  <div key={p.id} style={{ background: COLORS.raised, border: "1px solid " + COLORS.cardBorder, borderRadius: 14, padding: "11px 13px" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}>
+                      <span>{p.label}</span><span className="mono" style={{ color: COLORS.muted }}>{Math.round(p.score)}/{p.max}</span>
+                    </div>
+                    <div style={{ height: 6, borderRadius: 4, background: COLORS.border, overflow: "hidden" }}>
+                      <div style={{ height: "100%", width: `${ratio * 100}%`, background: col, borderRadius: 4 }} />
+                    </div>
+                    <div style={{ fontSize: 11.5, color: COLORS.muted, marginTop: 6 }}>{p.note}</div>
+                  </div>
+                );
+              })}
+            </div>
+          </SectionCard>
+
+          <div style={{ height: 16 }} />
+          {/* Summary */}
+          <SectionCard title="Summary">
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
+              {[
+                { label: "Income", value: fmt(rep.income), icon: <TrendingUp size={13} />, color: COLORS.green, delta: <ReportDelta cur={rep.income} prev={rep.prevIncome} higherIsBetter prevLabel={rep.r.prevLabel} /> },
+                { label: "Spending", value: fmt(rep.expense), icon: <TrendingDown size={13} />, color: COLORS.rose, delta: <ReportDelta cur={rep.expense} prev={rep.prevExpense} higherIsBetter={false} prevLabel={rep.r.prevLabel} /> },
+                { label: rep.net >= 0 ? "Saved" : "Overspent", value: fmt(Math.abs(rep.net)), icon: <Wallet size={13} />, color: rep.net >= 0 ? COLORS.green : COLORS.rose, delta: <ReportDelta cur={rep.net} prev={rep.prevNet} higherIsBetter prevLabel={rep.r.prevLabel} /> },
+                { label: "Savings rate", value: rep.savingsRate == null ? "—" : `${rep.savingsRate < 0 ? "−" : ""}${pctText(rep.savingsRate)}`, icon: <Target size={13} />, color: COLORS.blue, delta: <span style={{ color: COLORS.muted }}>{fmt(rep.expense / rep.days)} spent per day</span> },
+              ].map((s) => (
+                <div key={s.label} style={{ background: COLORS.raised, border: "1px solid " + COLORS.cardBorder, borderRadius: 16, padding: "13px 14px", minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 10.5, color: COLORS.muted, textTransform: "uppercase", letterSpacing: "0.06em", fontWeight: 800, marginBottom: 8 }}>
+                    <span style={{ width: 24, height: 24, borderRadius: 8, background: withAlpha(s.color, "1F"), color: s.color, display: "flex", alignItems: "center", justifyContent: "center" }}>{s.icon}</span>{s.label}
+                  </div>
+                  <div className="mono" style={{ fontSize: "clamp(16px, 4.6vw, 20px)", fontWeight: 800, overflowWrap: "anywhere" }}>{s.value}</div>
+                  <div style={{ fontSize: 11, marginTop: 4 }}>{s.delta}</div>
+                </div>
+              ))}
+            </div>
+            {rep.pace && (
+              <div style={{ marginTop: 12, padding: "11px 13px", borderRadius: 14, background: COLORS.raised, border: "1px solid " + COLORS.cardBorder, fontSize: 12.5, color: COLORS.muted, lineHeight: 1.5 }}>
+                <strong style={{ color: COLORS.text }}>Month pace:</strong> {fmt(rep.pace.spent)} spent so far, heading for about <strong style={{ color: COLORS.text }}>{fmt(rep.pace.projected)}</strong> by month end
+                {rep.pace.ref ? <> ({rep.pace.projected > rep.pace.ref.amount ? `${fmt(rep.pace.projected - rep.pace.ref.amount)} over` : `${fmt(rep.pace.ref.amount - rep.pace.projected)} under`} {rep.pace.ref.label}).</> : "."}
+              </div>
+            )}
+          </SectionCard>
+
+          <div style={{ height: 16 }} />
+          {/* Actions */}
+          <SectionCard title="What to do next" icon={<Lightbulb size={13} />}>
+            {rep.actions.length === 0 ? (
+              <EmptyNote>Nothing urgent — your finances look on track for this period. Keep logging and check back next week.</EmptyNote>
+            ) : (
+              <div style={{ display: "grid", gap: 10 }}>
+                {shownActions.map((a, i) => {
+                  const k = kindStyle[a.kind] || kindStyle.tip;
+                  return (
+                    <div key={i} style={{ display: "flex", gap: 12, padding: "12px 13px", borderRadius: 14, background: COLORS.raised, border: "1px solid " + (a.kind === "warn" ? withAlpha(COLORS.rose, "55") : COLORS.cardBorder) }}>
+                      <span style={{ width: 30, height: 30, borderRadius: 10, background: k.bg, color: k.color, display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}><k.Icon size={15} /></span>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 13.5, fontWeight: 800 }}>{a.title}</span>
+                          <span style={{ fontSize: 10, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.05em", color: k.color }}>{k.label}</span>
+                        </div>
+                        <div style={{ fontSize: 12.5, color: COLORS.muted, marginTop: 3, lineHeight: 1.5 }}>{a.detail}</div>
+                        {a.go && (
+                          <button className="no-print" onClick={() => runAction(a.go)} style={{
+                            marginTop: 8, display: "inline-flex", alignItems: "center", gap: 4, padding: "6px 11px", borderRadius: 999,
+                            border: "1px solid " + COLORS.border, background: COLORS.card, color: COLORS.text, fontSize: 12, fontWeight: 700, cursor: "pointer"
+                          }}>{a.go.label} <ChevronRight size={13} /></button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                {rep.actions.length > 6 && (
+                  <button className="no-print" onClick={() => setShowAllActions((v) => !v)} style={{
+                    background: "none", border: "1px dashed " + COLORS.border, borderRadius: 999, padding: "7px 12px",
+                    fontSize: 12, fontWeight: 700, color: COLORS.muted, cursor: "pointer"
+                  }}>{showAllActions ? "Show fewer" : `Show all ${rep.actions.length}`}</button>
+                )}
+              </div>
+            )}
+          </SectionCard>
+
+          {rep.wins.length > 0 && (
+            <>
+              <div style={{ height: 16 }} />
+              <SectionCard title="What went well" icon={<CheckCircle2 size={13} />}>
+                {rep.wins.map((w, i) => (
+                  <div key={i} style={{ display: "flex", gap: 10, alignItems: "flex-start", padding: "8px 2px", ...rowLine(i, rep.wins.length) }}>
+                    <CheckCircle2 size={16} style={{ color: COLORS.green, flexShrink: 0, marginTop: 1 }} />
+                    <span style={{ fontSize: 13, lineHeight: 1.5 }}>{w}</span>
+                  </div>
+                ))}
+              </SectionCard>
+            </>
+          )}
+
+          <div style={{ height: 16 }} />
+          {/* Where money went */}
+          <SectionCard title="Where your money went">
+            {rep.catRows.filter((x) => x.cur > 0).length === 0 ? <EmptyNote>No spending in this period.</EmptyNote> : rep.catRows.filter((x) => x.cur > 0).slice(0, 8).map((x, i, arr) => (
+              <div key={x.name} style={{ padding: "9px 2px", ...rowLine(i, arr.length) }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 8, marginBottom: 5 }}>
+                  <span style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13, fontWeight: 700, minWidth: 0 }}>
+                    <span style={{ width: 9, height: 9, borderRadius: 3, background: catColor(x.name), flexShrink: 0 }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{x.name}</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 13, fontWeight: 700, whiteSpace: "nowrap" }}>{fmt(x.cur)} <span style={{ color: COLORS.mutedLight, fontWeight: 600, fontSize: 11 }}>· {pctText(x.share)}</span></span>
+                </div>
+                <div style={{ height: 5, borderRadius: 3, background: COLORS.border, overflow: "hidden" }}>
+                  <div style={{ height: "100%", width: `${x.share * 100}%`, background: catColor(x.name), borderRadius: 3 }} />
+                </div>
+                <div style={{ fontSize: 11, marginTop: 4, color: COLORS.muted }}>
+                  {x.prev > 0 ? (
+                    <span style={{ color: x.change > 0 ? COLORS.rose : x.change < 0 ? COLORS.green : COLORS.muted, fontWeight: 700 }}>
+                      {x.change > 0 ? "▲" : x.change < 0 ? "▼" : "•"} {x.change === 0 ? "No change" : `${pctText(x.pct)} (${x.change > 0 ? "+" : "−"}${fmt(Math.abs(x.change))})`}
+                    </span>
+                  ) : <span>New this period</span>}
+                  <span> vs {rep.r.prevLabel}</span>
+                </div>
+              </div>
+            ))}
+          </SectionCard>
+
+          <div style={{ height: 16 }} />
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 16 }}>
+            <SectionCard title="Top places you spent" icon={<Store size={13} />}>
+              {rep.merchants.length === 0 ? <EmptyNote>Add notes to your expenses to see where you spend most.</EmptyNote> : rep.merchants.map((m, i) => (
+                <div key={m.name} style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "8px 2px", ...rowLine(i, rep.merchants.length) }}>
+                  <span style={{ minWidth: 0 }}>
+                    <span style={{ display: "block", fontSize: 13, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.name}</span>
+                    <span style={{ fontSize: 11, color: COLORS.muted }}>{m.count} visit{m.count === 1 ? "" : "s"} · avg {fmt(m.total / m.count)}</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 13, fontWeight: 700, whiteSpace: "nowrap" }}>{fmt(m.total)}</span>
+                </div>
+              ))}
+            </SectionCard>
+            <SectionCard title="Largest purchases" icon={<Receipt size={13} />}>
+              {rep.largest.length === 0 ? <EmptyNote>No expenses in this period.</EmptyNote> : rep.largest.map((e, i) => (
+                <div key={e.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, padding: "8px 2px", ...rowLine(i, rep.largest.length) }}>
+                  <span style={{ minWidth: 0 }}>
+                    <span style={{ display: "block", fontSize: 13, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{e.note || e.category}</span>
+                    <span style={{ fontSize: 11, color: COLORS.muted }}>{relDateLabel(e.date)} · {e.category}{e.unusual ? " · unusually large" : ""}</span>
+                  </span>
+                  <span className="mono" style={{ fontSize: 13, fontWeight: 700, whiteSpace: "nowrap", color: e.unusual ? COLORS.rose : COLORS.text }}>{fmt(e.amount)}</span>
+                </div>
+              ))}
+            </SectionCard>
+          </div>
+
+          <div style={{ height: 16 }} />
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 16 }}>
+            <SectionCard title="Cash cushion" icon={<ShieldCheck size={13} />}>
+              <div className="mono" style={{ fontSize: 22, fontWeight: 800 }}>{rep.runway == null ? "—" : `${Math.max(0, rep.runway).toFixed(1)} months`}</div>
+              <div style={{ fontSize: 12.5, color: COLORS.muted, marginTop: 4, lineHeight: 1.5 }}>
+                Your total balance of {fmt(rep.balance)} at your recent spending of {fmt(rep.avgMonthlySpend)}/month. A healthy emergency fund is 3–6 months ({fmt(rep.avgMonthlySpend * 3)}–{fmt(rep.avgMonthlySpend * 6)}).
+              </div>
+            </SectionCard>
+            <SectionCard title="Spending pattern" icon={<CalendarDays size={13} />}>
+              <div style={{ display: "flex", gap: 10 }}>
+                {[["Weekdays", rep.weekdayAvg], ["Weekends", rep.weekendAvg]].map(([label, v]) => (
+                  <div key={label} style={{ flex: 1, background: COLORS.raised, border: "1px solid " + COLORS.cardBorder, borderRadius: 14, padding: "10px 12px" }}>
+                    <div style={{ fontSize: 11, color: COLORS.muted, fontWeight: 700 }}>{label}</div>
+                    <div className="mono" style={{ fontSize: 16, fontWeight: 800 }}>{fmt(v)}</div>
+                    <div style={{ fontSize: 10.5, color: COLORS.mutedLight }}>per day</div>
+                  </div>
+                ))}
+              </div>
+            </SectionCard>
+          </div>
+
+          <div style={{ height: 16 }} />
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 16 }}>
+            <SectionCard title="Recurring commitments" icon={<Repeat size={13} />}>
+              {rep.recurringItems.filter((x) => x.type === "expense").length === 0 ? <EmptyNote>No active recurring bills.</EmptyNote> : (
+                <>
+                  <div style={{ fontSize: 12.5, color: COLORS.muted, marginBottom: 8 }}>
+                    <strong className="mono" style={{ color: COLORS.text, fontSize: 15 }}>{fmt(rep.recurringOut)}</strong> a month
+                    {rep.monthlyIncomeEst > 0 ? ` · ${pctText(rep.recurringOut / rep.monthlyIncomeEst)} of your typical income` : ""}
+                  </div>
+                  {rep.recurringItems.filter((x) => x.type === "expense").sort((a, b) => b.monthly - a.monthly).slice(0, 5).map((x, i, arr) => (
+                    <div key={x.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, padding: "6px 2px", ...rowLine(i, arr.length) }}>
+                      <span>{x.name}</span><span className="mono" style={{ fontWeight: 700 }}>{fmt(x.monthly)}/mo</span>
+                    </div>
+                  ))}
+                </>
+              )}
+            </SectionCard>
+            <SectionCard title="Money owed to you" icon={<Users size={13} />}>
+              {rep.owedTotal === 0 ? <EmptyNote>Nobody owes you anything right now.</EmptyNote> : (
+                <div style={{ fontSize: 12.5, color: COLORS.muted, lineHeight: 1.5 }}>
+                  <div className="mono" style={{ fontSize: 22, fontWeight: 800, color: COLORS.green }}>{fmt(rep.owedTotal)}</div>
+                  from {rep.owedPeople} {rep.owedPeople === 1 ? "person" : "people"}; the oldest has been waiting {rep.oldestOwedDays} day{rep.oldestOwedDays === 1 ? "" : "s"}.
+                </div>
+              )}
+            </SectionCard>
+          </div>
+
+          <div style={{ fontSize: 11, color: COLORS.mutedLight, textAlign: "center", margin: "16px 8px 0" }}>
+            Generated {new Date().toLocaleDateString("en-MY", { day: "numeric", month: "long", year: "numeric" })} from your logged transactions. Balance adjustments and transfers aren't counted as income or spending. Suggestions are general guidance, not financial advice.
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// Compact dashboard teaser for the report: score, grade and how many actions.
+function ReportTeaser({ allEntries, accounts, budgets, masterBudgets, recurring, groups, onOpen }) {
+  const rep = useMemo(() => buildReport({ allEntries, accounts, budgets, masterBudgets, recurring, groups, kind: "month" }),
+    [allEntries, accounts, budgets, masterBudgets, recurring, groups]);
+  if (rep.txCount === 0) return null;
+  const col = scoreColor(rep.score);
+  const urgent = rep.actions.filter((a) => a.pr >= 3).length;
+  return (
+    <button onClick={onOpen} style={{
+      width: "100%", textAlign: "left", display: "flex", alignItems: "center", gap: 14, cursor: "pointer",
+      background: COLORS.card, border: "1px solid " + COLORS.cardBorder, borderRadius: 20, padding: "14px 16px", boxShadow: SHADOW, color: COLORS.text
+    }}>
+      <BudgetRing pct={rep.score} color={col} size={52} stroke={6} label={rep.score} />
+      <span style={{ flex: 1, minWidth: 0 }}>
+        <span style={{ display: "block", fontSize: 11, color: COLORS.muted, fontWeight: 800, textTransform: "uppercase", letterSpacing: "0.08em" }}>Monthly report</span>
+        <span style={{ display: "block", fontSize: 14.5, fontWeight: 800 }}>Health {rep.score}/100 · <span style={{ color: col }}>{rep.grade}</span></span>
+        <span style={{ display: "block", fontSize: 12, color: COLORS.muted, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          {rep.actions.length ? `${rep.actions.length} suggestion${rep.actions.length === 1 ? "" : "s"}${urgent ? ` · ${urgent} need attention` : ""}` : "Everything looks on track"}
+        </span>
+      </span>
+      <ChevronRight size={18} style={{ color: COLORS.mutedLight, flexShrink: 0 }} />
+    </button>
+  );
+}
+
 /* ---------- budgets ---------- */
 
 // Status of one budget/goal. Budgets are about staying under a ceiling
@@ -3737,7 +4368,7 @@ function budgetStatusColor(status) {
 }
 const BUDGET_STATUS_LABEL = { over: "Over budget", near: "Near limit", ok: "On track", reached: "Goal reached", close: "Almost there", progress: "In progress" };
 
-function BudgetRing({ pct, color, size = 76, stroke = 8 }) {
+function BudgetRing({ pct, color, size = 76, stroke = 8, label }) {
   const r = (size - stroke) / 2;
   const circ = 2 * Math.PI * r;
   const shown = Math.max(0, Math.min(100, pct));
@@ -3749,7 +4380,7 @@ function BudgetRing({ pct, color, size = 76, stroke = 8 }) {
           strokeDasharray={circ} strokeDashoffset={circ * (1 - shown / 100)} style={{ transition: "stroke-dashoffset .5s ease" }} />
       </svg>
       <div className="mono" style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", fontSize: size >= 90 ? 18 : size >= 60 ? 14 : 11, fontWeight: 800 }}>
-        {Math.round(pct)}%
+        {label != null ? label : `${Math.round(pct)}%`}
       </div>
     </div>
   );
@@ -6033,6 +6664,12 @@ function GlobalStyle() {
         .sidebar-drawer, .sidebar-backdrop { display: none !important; }
       }
 
+      @media print {
+        .no-print, .nav-top-bar, .mobile-menu-btn, .sidebar-drawer, .sidebar-backdrop, .toast-stack { display: none !important; }
+        .app-root { padding: 0 !important; background: ${COLORS.bg} !important; }
+        .section-card, .section-card-collapsible { box-shadow: none !important; break-inside: avoid; }
+        * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      }
       @media (prefers-reduced-motion: reduce) {
         .hero-wave, .tab-panel, .nav-dropdown, .toast-item, .toast-leaving, .sidebar-drawer, .sidebar-backdrop, button { animation: none !important; transition: none !important; }
       }
